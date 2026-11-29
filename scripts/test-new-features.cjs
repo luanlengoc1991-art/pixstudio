@@ -422,7 +422,28 @@ function test(name, fn) {
         }
       }
     }
-    for (const d of dirs) scan(path.join(root, d));
+      for (const d of dirs) scan(path.join(root, d));
+  });
+
+  await test("chatgpt 2026 webview scripts: syntax validity, no thumbnail-click modal hijack & blob support", () => {
+    const scriptsSrc = fs.readFileSync(path.join(root, "renderer/lib/chatgpt/scripts.ts"), "utf8");
+    // Must NEVER auto-click gallery thumbnails (which opens ChatGPT's "Describe edits" lightbox)
+    assert(!/thumb\.click\(\)/.test(scriptsSrc), "POLL_SCRIPT must never call thumb.click()");
+    // Must never prefer "Describe edits" input over #prompt-textarea
+    assert(scriptsSrc.includes("isEditModalInput"), "FILL_AND_SEND_SCRIPT must guard against Describe edits modal input");
+    // Must support ChatGPT 2026 blob: image URLs and new turn attributes
+    assert(scriptsSrc.includes('str.startsWith("blob:")'), "CAPTURE_SCRIPT must handle blob: URLs");
+    assert(scriptsSrc.includes("data-response-body"), "POLL_SCRIPT must support [data-response-body] image turns");
+    assert(scriptsSrc.includes("Show generated image"), "POLL_SCRIPT must scan Show generated image gallery thumbnails");
+    assert(scriptsSrc.includes("DISMISS_MODAL_SCRIPT"), "scripts.ts must export DISMISS_MODAL_SCRIPT");
+
+    // Extract raw JS IIFEs from CAPTURE_SCRIPT, LOGIN_CHECK_SCRIPT, DISMISS_MODAL_SCRIPT, ATTACHMENT_STATUS_SCRIPT and parse with vm.Script
+    const vm = require("vm");
+    const rawBlocks = [...scriptsSrc.matchAll(/export const (CAPTURE_SCRIPT|LOGIN_CHECK_SCRIPT|DISMISS_MODAL_SCRIPT|ATTACHMENT_STATUS_SCRIPT|REGISTER_UPLOADS_SCRIPT)\s*=\s*String\.raw`([\s\S]*?)`;/g)];
+    assert.strictEqual(rawBlocks.length, 5, `Expected 5 static String.raw scripts, found ${rawBlocks.length}`);
+    for (const [, name, body] of rawBlocks) {
+      new vm.Script(body, { filename: `${name}.js` });
+    }
   });
 
   console.log(`\nALL ${passed} TEST SUITES PASSED!`);

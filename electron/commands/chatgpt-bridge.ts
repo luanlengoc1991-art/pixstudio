@@ -126,14 +126,48 @@ export const attachFiles = async (
   const attachedHere = !dbg.isAttached();
   try {
     if (attachedHere) dbg.attach("1.3");
-    const { root } = await dbg.sendCommand("DOM.getDocument", { depth: 0 });
-    const { nodeIds } = await dbg.sendCommand("DOM.querySelectorAll", {
-      nodeId: root.nodeId,
-      selector: 'input[type="file"]',
-    });
-    if (!nodeIds?.length) return false;
+    await dbg.sendCommand("DOM.enable");
 
-    // Prefer the input that takes images and several files
+    // In ChatGPT's 2026 UI, <input type="file"> may only mount after clicking the composer "+" button,
+    // and any open image lightbox ("Describe edits") must be dismissed first so we attach to the chat composer.
+    await contents
+      .executeJavaScript(
+        `(() => {
+          const closeModal = document.querySelector('[role="dialog"] button[aria-label*="Close" i], [role="dialog"] button[aria-label*="Đóng" i]');
+          if (closeModal) { try { closeModal.click(); } catch (e) {} }
+          let fileInput = document.querySelector('input[type="file"][multiple], input[type="file"]:not([capture])');
+          if (!fileInput) {
+            const plus = document.querySelector('[data-testid="composer-plus-btn"], button[data-testid*="plus"], button[data-testid*="attach"], button[aria-label*="Thêm tệp" i], button[aria-label*="Add files" i], button[aria-label*="Attach" i]');
+            if (plus) {
+              plus.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window }));
+              plus.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, view: window }));
+              plus.click();
+            }
+          }
+          document.querySelectorAll('input[type="file"]').forEach((el) => {
+            try { el.setAttribute("multiple", "multiple"); } catch (e) {}
+          });
+          return true;
+        })()`,
+      )
+      .catch(() => false);
+
+    let nodeIds: number[] = [];
+    for (let retry = 0; retry < 6; retry++) {
+      const { root } = await dbg.sendCommand("DOM.getDocument", { depth: -1, pierce: true });
+      const res = await dbg.sendCommand("DOM.querySelectorAll", {
+        nodeId: root.nodeId,
+        selector: 'input[type="file"]',
+      });
+      if (res?.nodeIds?.length) {
+        nodeIds = res.nodeIds;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+    if (!nodeIds.length) return false;
+
+    // Prefer the input that takes images and several files (excluding camera capture inputs)
     let target = nodeIds[0];
     let multiple = false;
     let best = -1;
@@ -141,6 +175,7 @@ export const attachFiles = async (
       const { attributes } = await dbg.sendCommand("DOM.getAttributes", { nodeId });
       const attrs: Record<string, string> = {};
       for (let i = 0; i < attributes.length; i += 2) attrs[attributes[i]] = attributes[i + 1];
+      if ("capture" in attrs) continue;
       const accept = attrs.accept || "";
       const score = (accept === "" || accept.includes("image") ? 2 : 0) + ("multiple" in attrs ? 1 : 0);
       if (score > best) {
@@ -150,14 +185,39 @@ export const attachFiles = async (
       }
     }
 
-    if (multiple) {
-      await dbg.sendCommand("DOM.setFileInputFiles", { nodeId: target, files: paths });
+    if (multiple || paths.length === 1) {
+      try {
+        await dbg.sendCommand("DOM.setFileInputFiles", { nodeId: target, files: paths });
+      } catch {
+        for (const path of paths) {
+          await dbg.sendCommand("DOM.setFileInputFiles", { nodeId: target, files: [path] });
+          await new Promise((resolve) => setTimeout(resolve, 700));
+        }
+      }
     } else {
       for (const path of paths) {
         await dbg.sendCommand("DOM.setFileInputFiles", { nodeId: target, files: [path] });
-        await new Promise((resolve) => setTimeout(resolve, 1200));
+        await new Promise((resolve) => setTimeout(resolve, 900));
       }
     }
+
+    // CDP sets input.files at the protocol layer; dispatch input + change so React's uploader starts immediately
+    await contents
+      .executeJavaScript(
+        `(() => {
+          let fired = false;
+          document.querySelectorAll('input[type="file"]').forEach((input) => {
+            if (!input.files || input.files.length === 0) return;
+            try {
+              input.dispatchEvent(new Event("input", { bubbles: true }));
+              input.dispatchEvent(new Event("change", { bubbles: true }));
+              fired = true;
+            } catch (e) {}
+          });
+          return fired;
+        })()`,
+      )
+      .catch(() => false);
     return true;
   } catch (error) {
     logit("❌ ChatGPT attach error: ", error);

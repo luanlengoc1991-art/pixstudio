@@ -15,9 +15,10 @@ import {
   updateChatGptToolStateAtom,
 } from "@/atoms/chatgpt-atom";
 import {
-  ATTACHMENT_COUNT_SCRIPT,
+  ATTACHMENT_STATUS_SCRIPT,
   CAPTURE_SCRIPT,
   CHATGPT_URL,
+  DISMISS_MODAL_SCRIPT,
   FETCH_IMAGE_SCRIPT,
   FILL_AND_SEND_SCRIPT,
   FILL_ERRORS,
@@ -97,9 +98,17 @@ export default function ChatGptPanel() {
       exec(CAPTURE_SCRIPT);
       checkLogin();
     };
+    const onNav = () => {
+      try {
+        setNav({ back: view.canGoBack(), forward: view.canGoForward() });
+      } catch {}
+      exec(CAPTURE_SCRIPT);
+    };
     view.addEventListener("dom-ready", onReady);
     view.addEventListener("did-start-loading", onStart);
     view.addEventListener("did-stop-loading", onStop);
+    view.addEventListener("did-navigate", onNav);
+    view.addEventListener("did-navigate-in-page", onNav);
     const timer = window.setInterval(() => readyRef.current && checkLogin(), 4000);
     setConnection("checking");
     return () => {
@@ -107,6 +116,8 @@ export default function ChatGptPanel() {
       view.removeEventListener("dom-ready", onReady);
       view.removeEventListener("did-start-loading", onStart);
       view.removeEventListener("did-stop-loading", onStop);
+      view.removeEventListener("did-navigate", onNav);
+      view.removeEventListener("did-navigate-in-page", onNav);
     };
   }, [exec, checkLogin, setConnection]);
 
@@ -177,22 +188,27 @@ export default function ChatGptPanel() {
     await exec(RESET_CAPTURE_SCRIPT(job.newChat || !!job.collectOnly, [...fileNames, ...files.map((f) => f.name)], !job.collectOnly));
     if (job.collectOnly) return collect(job, files, isCurrent, update, fail);
 
-    // Attach the images before typing, and only send once they show in the composer
+    // Dismiss any open image lightbox ("Describe edits") before interacting with the chat composer
+    await exec(DISMISS_MODAL_SCRIPT);
+
+    // Attach the images before typing, and only send once their chips show AND upload spinners finish
     let attachedSynthetic = false;
     if (files.length) {
       const id = ref.current!.getWebContentsId();
-      const count = async () => (await exec<number>(ATTACHMENT_COUNT_SCRIPT)) ?? -1;
+      const status = async () => (await exec<{ count: number; uploading: boolean }>(ATTACHMENT_STATUS_SCRIPT)) ?? { count: -1, uploading: false };
       const waitFor = async (target: number, ms: number) => {
         for (const end = Date.now() + ms; Date.now() < end; ) {
-          if ((await count()) >= target) return true;
+          const cur = await status();
+          if (cur.count >= target && !cur.uploading) return true;
           await sleep(300);
         }
-        return false;
+        const last = await status();
+        return last.count >= target;
       };
-      const start = Math.max(0, await count());
+      const start = Math.max(0, (await status()).count);
       const target = start + files.length;
 
-      // 1. Real files through the DevTools protocol, as a file dialog would
+      // 1. Real files through the DevTools protocol + synthetic input/change dispatch
       await window.electron.invoke(ELECTRON_COMMANDS.CHATGPT_ATTACH_FILES, { webContentsId: id, paths: job.imagePaths });
       let attached = await waitFor(target, 15000);
       // 2. Native clipboard paste, one image at a time
@@ -206,17 +222,18 @@ export default function ChatGptPanel() {
       // 3. Synthetic file input / drop / paste events inside the page
       if (!attached) attachedSynthetic = true;
       else {
-        await sleep(1500);
+        await sleep(900);
         await exec(REGISTER_UPLOADS_SCRIPT);
       }
     }
 
     const result = await exec<{ ok: boolean; reason?: string }>(
-      FILL_AND_SEND_SCRIPT(job.prompt, attachedSynthetic ? files : [], !!job.nativeEdit),
+      FILL_AND_SEND_SCRIPT(job.prompt, attachedSynthetic ? files : [], false),
       true,
     );
     if (!result?.ok) return fail(FILL_ERRORS[result?.reason ?? ""] ?? "Không gửi được yêu cầu sang ChatGPT. Hãy thử lại.");
-    await sleep(1500);
+    await sleep(1200);
+    await exec(CAPTURE_SCRIPT);
     await exec(REGISTER_UPLOADS_SCRIPT);
     return collect(job, files, isCurrent, update, fail);
   };
@@ -287,20 +304,25 @@ export default function ChatGptPanel() {
         }
       } else {
         // One image: done once it arrived and ChatGPT stopped working
-        if (!multi && collected.length > 0 && !generating && quietFor > 4000) return update({ status: "done", message: "Hoàn tất." });
-        // Sequential layer batch: stop immediately if ChatGPT reported all layers extracted
-        if (job.stopOnTextComplete && collected.length > 0 && !generating && quietFor > 3500 && isLayerSequenceComplete(poll?.assistantText || "")) {
+        if (!multi && collected.length > 0 && !generating && quietFor > 3000) return update({ status: "done", message: "Hoàn tất." });
+        // Sequential layer batch: stop immediately if ChatGPT reported all layers extracted (even when 0 new images in batch 2)
+        if (job.stopOnTextComplete && !generating && idlePolls >= 5 && isLayerSequenceComplete(poll?.assistantText || "")) {
           return update({
             status: "done",
             sequenceCompleted: true,
-            message: `Đã bóc tách toàn bộ ${collected.length} layer của ảnh.`,
+            message: collected.length
+              ? `Đã bóc tách toàn bộ ${collected.length} layer của đợt này.`
+              : "GPT xác nhận đã bóc tách hết toàn bộ các cụm đối tượng chính.",
           });
         }
-        // Several images: stop early only when some arrived and ChatGPT has been quiet for 2 minutes
-        if (multi && collected.length > 0 && idlePolls > 100 && quietFor > 120000) {
+        // Multi-image batch: once ChatGPT's composer is genuinely idle (Stop button gone, Send/Voice ready)
+        // and image count has stayed stable for ~6 seconds, return collected images right away instead of hanging 2 minutes
+        if (multi && collected.length > 0 && !generating && idlePolls >= 9 && quietFor > 6000) {
           return update({
-            status: "partial",
-            message: `ChatGPT đã dừng ở ${collected.length}/${job.expected} ảnh. Bấm "Tách tiếp" để lấy phần còn lại.`,
+            status: job.stopOnTextComplete ? "done" : "partial",
+            message: job.stopOnTextComplete
+              ? `Hoàn tất đợt này (${collected.length} ảnh).`
+              : `ChatGPT đã hoàn tất ${collected.length}/${job.expected} ảnh. Bấm "Tách tiếp" nếu muốn tạo thêm lớp còn lại.`,
           });
         }
         const waited = Math.round((Date.now() - sentAt) / 1000);

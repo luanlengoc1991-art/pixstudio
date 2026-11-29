@@ -57,6 +57,18 @@ import {
 
 type Mode = "auto" | "sequential" | "custom" | "text";
 
+const SESSION_KEY = "lms.layerSeparation.session.v1";
+
+type SavedLayerSession = {
+  mode: Mode;
+  imagePath: string;
+  layers: string[];
+  regions: Region[];
+  exclusions: Region[];
+  total: number;
+  seqFinishedEarly?: boolean;
+};
+
 const STEPS = [
   "Đang tải ảnh gốc & khởi tạo...",
   "Đang gửi yêu cầu bóc tách lớp sang AI...",
@@ -107,6 +119,9 @@ export default function LayerSeparationTool() {
     setImagePath(path);
     setRegions([]);
     setExclusions([]);
+    setBase([]);
+    setJobIds([]);
+    setSeqFinishedEarly(false);
     toast({
       title: "Đã nạp ảnh vào Bóc Tách Layer",
       description: "Chọn tách tự động, tách theo đợt, tách đối tượng hoặc bóc tách chữ.",
@@ -117,7 +132,49 @@ export default function LayerSeparationTool() {
   const layers = [...base, ...(ownJob ? job.state!.results : [])];
   const running = job.running && ownJob;
   const complete = seqFinishedEarly || layers.length >= total;
-  const started = jobIds.length > 0;
+  const started = jobIds.length > 0 || layers.length > 0;
+  const restoredOnce = useRef(false);
+
+  // Restore the last separated session on first open so closing the tab/app never loses layers
+  useEffect(() => {
+    if (restoredOnce.current) return;
+    restoredOnce.current = true;
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as SavedLayerSession;
+      if (!saved?.imagePath || !Array.isArray(saved.layers) || saved.layers.length === 0) return;
+      setImagePath((cur) => cur || saved.imagePath);
+      setMode(saved.mode || "auto");
+      setRegions(Array.isArray(saved.regions) ? saved.regions : []);
+      setExclusions(Array.isArray(saved.exclusions) ? saved.exclusions : []);
+      setTotal(saved.total || saved.layers.length);
+      setSeqFinishedEarly(Boolean(saved.seqFinishedEarly));
+      setBase((cur) => (cur.length ? cur : saved.layers));
+      runSettings.current = {
+        mode: saved.mode || "auto",
+        regions: Array.isArray(saved.regions) ? saved.regions : [],
+        exclusions: Array.isArray(saved.exclusions) ? saved.exclusions : [],
+      };
+    } catch {}
+  }, []);
+
+  // Persist current separated layers whenever they settle
+  useEffect(() => {
+    if (!imagePath || !layers.length || running) return;
+    try {
+      const payload: SavedLayerSession = {
+        mode: runSettings.current.mode,
+        imagePath,
+        layers,
+        regions: runSettings.current.regions,
+        exclusions: runSettings.current.exclusions,
+        total,
+        seqFinishedEarly,
+      };
+      localStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+    } catch {}
+  }, [imagePath, layers.length, running, total, seqFinishedEarly]);
 
   // Automatic batch-2 continuation in "sequential" mode
   useEffect(() => {
@@ -328,6 +385,12 @@ export default function LayerSeparationTool() {
             setImagePath(path);
             setRegions([]);
             setExclusions([]);
+            setBase([]);
+            setJobIds([]);
+            setSeqFinishedEarly(false);
+            try {
+              localStorage.removeItem(SESSION_KEY);
+            } catch {}
           }}
         />
 
